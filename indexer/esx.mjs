@@ -128,10 +128,10 @@ function slotsFor(dayTR) {
 const trDay = (ms) => new Date(ms + TR).toISOString().slice(0, 10);
 /** The day's slots, thinned evenly when a daily cap is set (keeps the morning/evening shape). */
 function plan(day) {
-  // Nov 21: three single posts a day at fixed Türkiye times (minutes vary by day); threads are in threadTimes
+  // Nov 29: two posts a day in total. 19:30 TR = one post that explains ElyScreener (this slot);
+  // 20:45 TR = the mystery "coin coming soon" two-text post with two cards (threadTimes → postTeaser)
   const [y, m, d] = day.split("-").map(Number);
-  const r = rng(y * 10000 + m * 100 + d + 3);
-  return [[10, 30], [17, 15], [22, 30]].map(([h, mi]) => Date.UTC(y, m - 1, d, h, mi + Math.floor(r() * 20)) - TR);
+  return [[19, 30]].map(([h, mi]) => Date.UTC(y, m - 1, d, h, mi) - TR);
 }
 /** Threads: through THREAD_BUSY_UNTIL (TR days) ten a day spread over the day, after that one at 20:40 TR. */
 const THREAD_BUSY_UNTIL = "2026-11-15";
@@ -141,8 +141,7 @@ function threadTimes(day) {
   const r = rng(y * 10000 + m * 100 + d + 7);
   if (env("ES_X_THREADS") === "0") return []; // threads off
   // Nov 11: ten threads a day, spread from late morning to late evening TR, between the single posts; minutes differ each day
-  return [[14, 0], [19, 20], [21, 10]].map( // Nov 21: three threads a day, two in the hours US users are awake
-   ([h, mi]) => at(h, mi + Math.floor(r() * 20)));
+  return [[20, 45]].map(([h, mi]) => at(h, mi)); // Nov 29: one mystery teaser (two texts, two cards) at 20:45 TR
 }
 /** Which theme a thread time gets: each day every theme once, the order shifts from day to day. */
 function themeFor(at) {
@@ -570,6 +569,55 @@ async function postOne(slotIdx, asThread = false, themeIdx = 0) {
   await q(`insert into es_x_posts (kind, token, tpl, text, tweet_id) values ($1, $2, $3, $4, $5)`, [p.kind, p.token, p.tpl ?? null, text, p.tweetId ?? null]);
 }
 
+// Nov 29: the 20:45 TR post. A mystery teaser that a coin is coming — never a date, never a name, never a promise.
+// Two short texts, each with its own card, the second replying to the first. Rotates so it never repeats for 8 days.
+const tc = (a, b, c, chip, tag) => ({ lines: [a, b, c], chip, tag });
+const TEASERS = [
+  { t: [`something is brewing at elyscreener. can't say what yet 👀`, `when it's ready you'll hear it here first. from this account, nobody else\n\n#crypto #memecoins`],
+    c: [tc("Something is", "brewing.", "Not telling yet.", "elyscreener.com", "COMING SOON"), tc("You'll hear it", "here first.", "Only here.", "@elyscreener", "COMING SOON")] },
+  { t: [`you kept asking when. we kept saying soon`, `soon is getting closer. guess what it is in the replies 👇\n\n#altcoins #onchain`],
+    c: [tc("You kept asking.", "We heard you.", "", "elyscreener.com", "SOON"), tc("Guess what", "it is.", "Reply below.", "@elyscreener", "SOON")] },
+  { t: [`ok fine. a coin is coming to elyscreener. soon. no date, no name yet 🤫`, `when it's real it gets posted here and only here. anything else is fake\n\n#memecoins #crypto`],
+    c: [tc("A coin is", "coming.", "No date. No name.", "elyscreener.com", "COMING SOON"), tc("Only trust", "this account.", "Everything else is fake.", "@elyscreener", "OFFICIAL")] },
+  { t: [`what would you want from an elyscreener coin? we're reading everything 👀`, `closer than you think. keep the ideas coming\n\n#altseason #Web3`],
+    c: [tc("What would you", "want from it?", "Tell us.", "elyscreener.com", "COMING SOON"), tc("Closer", "than you think.", "", "@elyscreener", "COMING SOON")] },
+  { t: [`the quiet part is almost over`, `fake elyscreener coins will show up the second this is real. only trust what's posted on this account\n\n#scamalert #crypto`],
+    c: [tc("The quiet part", "is almost over.", "", "elyscreener.com", "SOON"), tc("Fakes will show up.", "Only trust", "this account.", "@elyscreener", "OFFICIAL")] },
+  { t: [`one more thing is coming to elyscreener 👀`, `turn on notifications, you won't want to hear it second hand 🔔\n\n#crypto #DeFi`],
+    c: [tc("One more", "thing is coming.", "", "elyscreener.com", "COMING SOON"), tc("Turn on", "notifications.", "Hear it first.", "@elyscreener", "STAY CLOSE")] },
+  { t: [`something new is almost ready at elyscreener`, `we're not going to say when. just that it's soon. reply if you're watching 🙋\n\n#memecoin #CryptoNews`],
+    c: [tc("Something new", "is almost ready.", "", "elyscreener.com", "COMING SOON"), tc("Who is", "watching?", "Reply below.", "@elyscreener", "COMING SOON")] },
+  { t: [`not everyone is going to see this coming`, `a coin, from the team behind the screener. details soon, from here only\n\n#GemHunter #Trading`],
+    c: [tc("Not everyone", "will see it", "coming.", "elyscreener.com", "COMING SOON"), tc("A coin.", "Details soon.", "Only from here.", "@elyscreener", "OFFICIAL")] },
+];
+async function postTeaser() {
+  const done = await q(`select 1 from es_x_posts where kind = 'teaser' and at > now() - interval '20 hours'`).catch(() => []);
+  if (done.length) { log("teaser already posted today"); return; }
+  const last = (await q(`select tpl from es_x_posts where kind = 'teaser' order by at desc limit ${TEASERS.length - 1}`).catch(() => [])).map((x) => x.tpl);
+  const idx = [...TEASERS.keys()].filter((i) => !last.includes(i));
+  const i = idx.length ? idx[Math.floor(rng(Date.now() & 0xffffffff)() * idx.length)] : 0;
+  const t = TEASERS[i];
+  const texts = t.t.map((s) => (xLength(s) > 280 ? s.split("\n\n")[0] : s));
+  const cards = t.c.map((c) => featureCard({ ...c, lines: c.lines.filter(Boolean) }));
+  if (DRY || !KEYS.apiKey) {
+    mkdirSync("/tmp/esx", { recursive: true });
+    cards.forEach((c, k) => writeFileSync(`/tmp/esx/${Date.now()}-teaser-${k + 1}.png`, c));
+    log(`[dry] teaser\n${texts.map((s, k) => `(${k + 1}) ${s}`).join("\n---\n")}`);
+  } else {
+    let prev = null, first = null;
+    for (const [k, text] of texts.entries()) {
+      const mediaId = await uploadImage(cards[k]);
+      prev = await tweet(text, { mediaId, ...(prev ? { replyTo: prev } : {}) });
+      first ??= prev;
+      await sleep(3000);
+    }
+    log(`posted teaser ${first} (${texts.length} posts)`);
+    await q(`insert into es_x_posts (kind, token, tpl, text, tweet_id) values ('teaser', null, $1, $2, $3)`, [i, texts.join("\n---\n"), first]);
+    return;
+  }
+  await q(`insert into es_x_posts (kind, token, tpl, text, tweet_id) values ('teaser', null, $1, $2, null)`, [i, texts.join("\n---\n")]);
+}
+
 const CLOSERS = ["every coin on Elysium, live on ElyScreener", "all of it free on ElyScreener, no sign-up", "search any coin on ElyScreener and trade it right on its page", "wallets, whales and holders for every coin, on ElyScreener", "ElyScreener has the rest, every launchpad and every coin"];
 async function postThread(p, r, recent) {
   const texts = [];
@@ -912,7 +960,8 @@ async function main() {
     // never two posts within 15 min (restarts, clock drift)
     const recent = await q(`select 1 from es_x_posts where at > now() - interval '15 minutes'`).catch(() => []);
     if (Date.now() < blockedUntil) log("X daily limit still on, slot skipped");
-    else if (isThread || !recent.length) await postOne(idx++, isThread, isThread ? themeFor(at) : 0).catch((e) => log("post failed:", e.message));
+    else if (isThread) await postTeaser().catch((e) => log("teaser failed:", e.message));
+    else if (!recent.length) await postOne(idx++, false, 0).catch((e) => log("post failed:", e.message));
   }
 }
 main().catch((e) => { log("fatal", e.message); process.exit(1); });
