@@ -36,6 +36,8 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import pg from "pg";
 import { checkCard, featureCard, freshCard, gainerCard, listCard, padsCard, smartCard } from "./escards.mjs";
 import { classify, phrase, writePost, xLength, KB } from "./esask.mjs";
+import { buildDataThread } from "./esdata.mjs";
+import { card as card2, R as R2 } from "./escards2.mjs";
 
 const TR = 3 * 3600e3;
 const SITE = "elyscreener.com";
@@ -50,6 +52,9 @@ const MAINNET = Date.UTC(2026, 10, 9, 0, 0); // Nov 9, 2026
 // Nov 12: general mode (default). The account posts about ElyScreener as a whole (every chain, buying, selling,
 // launching, the tools), not about Elysium alone. ES_X_GENERAL=0 brings the old Elysium data posts back.
 const GENERAL = env("ES_X_GENERAL") !== "0";
+// Nov 30: every post is in the new style (data thread of five, Robland-like cards in ElyScreener colours).
+// ES_X_DATA=0 goes back to the old single posts.
+const styleCard = (c, pills, title = "What you get", btn = "elyscreener.com") => card2({ tag: `· ${c.tag}`, label: c.tag, lines: c.lines, hl: c.lines.length - 1, sub: [c.chip], panel: R2.cta(title, pills || ["Every chain, one screen", "Buy, sell and launch", "A safety label on every coin"], btn) });
 
 // ------------------------------------------------------------------ X API (OAuth 1.0a, user context)
 const enc = (s) => encodeURIComponent(s).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
@@ -429,7 +434,7 @@ async function general(r) {
   const idx = [...GENERAL_POSTS.keys()].filter((i) => !last.includes(i));
   const i = idx.length ? pick(r, idx) : Math.floor(r() * GENERAL_POSTS.length);
   const f = GENERAL_POSTS[i];
-  return { kind: "general", token: null, tpl: i, text: pick(r, f.text)(), card: featureCard(f.card) };
+  return { kind: "general", token: null, tpl: i, text: pick(r, f.text)(), card: styleCard(f.card) };
 }
 
 // Nov 11: four posts a day about Auto Trade and trading right on ElyScreener (only what the site really does)
@@ -539,8 +544,37 @@ async function compose(slotIdx, r) {
   return null;
 }
 
+// Nov 30: the daily post is a five-post data thread, measured numbers only, one card each (esdata.mjs)
+let dataStarted = false;
+async function postDataThread() {
+  const rows = await q(`select tpl from es_x_posts where kind = 'datathread' order by at desc limit 9`).catch(() => []);
+  const t = await buildDataThread(rows.map((x) => x.tpl));
+  if (!t) return false;
+  let first = null;
+  if (DRY || !KEYS.apiKey) {
+    mkdirSync("/tmp/esx", { recursive: true });
+    t.cards.forEach((c, k) => writeFileSync(`/tmp/esx/${Date.now()}-data-${k + 1}.png`, c));
+    log(`[dry] datathread ${t.kind} ${t.chain}\n${t.texts.map((s, k) => `(${k + 1}) ${s}`).join("\n---\n")}`);
+  } else {
+    let prev = null;
+    for (const [k, text] of t.texts.entries()) {
+      const mediaId = await uploadImage(t.cards[k]);
+      dataStarted = true;
+      prev = await tweet(text, { mediaId, ...(prev ? { replyTo: prev } : {}) });
+      first ??= prev;
+      await sleep(3000);
+    }
+    log(`posted datathread ${t.kind} ${t.chain} ${first}`);
+  }
+  await q(`insert into es_x_posts (kind, token, tpl, text, tweet_id) values ('datathread', null, $1, $2, $3)`, [t.idx, t.texts.join("\n---\n"), first]);
+  return true;
+}
 async function postOne(slotIdx, asThread = false, themeIdx = 0) {
   await loadHype();
+  if (!asThread && GENERAL && env("ES_X_DATA") !== "0") {
+    dataStarted = false;
+    try { if (await postDataThread()) return; } catch (e) { log("data thread:", e.message); if (dataStarted) return; }
+  }
   const r = rng(Date.now() & 0xffffffff);
   const p = (asThread && (await thread(themeIdx).catch((e) => { log("thread:", e.message); return null; }))) || (await compose(slotIdx, r));
   if (!p) { log("nothing worth posting, slot skipped"); return; }
@@ -598,7 +632,7 @@ async function postTeaser() {
   const i = idx.length ? idx[Math.floor(rng(Date.now() & 0xffffffff)() * idx.length)] : 0;
   const t = TEASERS[i];
   const texts = t.t.map((s) => (xLength(s) > 280 ? s.split("\n\n")[0] : s));
-  const cards = t.c.map((c) => featureCard({ ...c, lines: c.lines.filter(Boolean) }));
+  const cards = t.c.map((c) => styleCard({ ...c, lines: c.lines.filter(Boolean) }, ["Official updates only", "Turn on notifications", "No date yet"], "From @elyscreener", "@elyscreener"));
   if (DRY || !KEYS.apiKey) {
     mkdirSync("/tmp/esx", { recursive: true });
     cards.forEach((c, k) => writeFileSync(`/tmp/esx/${Date.now()}-teaser-${k + 1}.png`, c));
