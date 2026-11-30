@@ -155,6 +155,9 @@ export function makeRpc(urls, log = console.log, plain = false) {
           if (lagTries++ < 3) { await new Promise((r) => setTimeout(r, 400)); i--; }
           continue;
         }
+        // a contract call that reverts (token without tokenURI, not a token at all...) answers the same on every node:
+        // fail at once instead of walking all nodes three times with waits (that made 2 new pools cost ~75 s)
+        if (method === "eth_call" && /revert|invalid opcode|out of gas|abi/i.test(e.message)) throw e;
         // a node that is a few blocks behind says "beyond current head": just ask the next node
         if (/beyond current head|header not found|unknown block/i.test(e.message)) continue;
         // a node that is busy / rate limiting us: the next node (it's not about the range)
@@ -399,10 +402,10 @@ export function makeElysium(cfg, store) {
     }
   }
 
-  async function tokenInfo(a) {
+  async function tokenInfo(a, fresh = true) {
     let [name, sym, dec, sup, uri] = await Promise.all([call(a, SEL.name), symbol(a), call(a, SEL.decimals), call(a, SEL.totalSupply), call(a, SEL.tokenURI)]);
     // brand-new token on a node that's a few blocks behind: wait and read again
-    for (let i = 1; i <= 3 && !sym && !decodeString(name); i++) {
+    for (let i = 1; fresh && i <= 3 && !sym && !decodeString(name); i++) {
       await new Promise((r) => setTimeout(r, 2000 * i));
       [name, sym, dec, sup, uri] = await Promise.all([call(a, SEL.name), symbol(a), call(a, SEL.decimals), call(a, SEL.totalSupply), call(a, SEL.tokenURI)]);
     }
@@ -704,7 +707,7 @@ export function makeElysium(cfg, store) {
     if (known && known.pool && known.venue !== "curve") return; // first pool wins (the launch pool)
     // a bonding-curve coin (Pons) that just graduated: its first real pool replaces the curve; name, launchpad, maker and birth stay
     const fromCurve = !!known && known.venue === "curve";
-    const info = fromCurve ? { name: known.name, symbol: known.symbol, decimals: known.decimals, supply: known.supply, uri: known.uri, image: known.image, description: known.description } : await tokenInfo(p.token);
+    const info = fromCurve ? { name: known.name, symbol: known.symbol, decimals: known.decimals, supply: known.supply, uri: known.uri, image: known.image, description: known.description } : await tokenInfo(p.token, recent(p.block));
     // p.external: a coin that already trades somewhere (listed from a DEX list, no creation transaction to read)
     const maker = fromCurve ? known.maker : p.external ? null : await txField(txTo, p.tx, "to");
     const creator = fromCurve ? known.creator : p.external ? null : await txField(txFrom, p.tx, "from");
@@ -788,7 +791,8 @@ export function makeElysium(cfg, store) {
       await addPool({ token, hype: h0 ? c0 : c1, venue: "cl", pool: l.topics[1].toLowerCase(), manager: lc(l.address), fee: Number(uintAt(l.data, 1)), tickSpacing: spacing, hooks: addrWord(l.data, 0), sqrt: uintAt(l.data, 3), tokenIs0: !h0, block: Number(l.blockNumber), tx: l.transactionHash });
     });
     // WHYPE symbols first (shared by many pools), then the pools in parallel
-    await pool(jobs, Number(process.env.ELY_POOL_CONC || 40));
+    const timed = jobs.map((j) => async () => { const t0 = Date.now(); try { return await j(); } finally { const d = Date.now() - t0; if (d > 8000) log(`elysium: slow pool job ${d} ms`); } });
+    await pool(timed, Number(process.env.ELY_POOL_CONC || 40));
     if (!only) spd.poolJobs += Date.now() - pt1;
   }
 
